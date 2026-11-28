@@ -21,3 +21,4 @@ license/license.key
 *.key
 /build
 /dist
+/excel_sync_color/__pycache__
