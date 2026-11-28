@@ -15,7 +15,8 @@ import copy
 import json
 import time
 import shutil
-# import tempfile  # 用于生成安全的临时文件路径
+import pythoncom
+import win32com.client as win32
 import Log_Manager
 
 # 记录应用程序启动时间（用于性能分析或日志记录）
@@ -49,6 +50,7 @@ FILE_ATTRIBUTE_SYSTEM = 0x04  # 系统属性（强化隐藏）
 EnableSignatureVerify = True  # 是否启用签名验证（控制开关）
 
 output_path = '.\\outputfile'
+temp_path = FileHandler.get_system_temp_dir()
 json_file_path = '.\\json\\config.json'
 license_file_path = '.\\license\\license.key'
 compare_info_file_path = '.\\result.log'
@@ -56,7 +58,6 @@ log_file_path = '.\\log\\processor.log'
 error_info_path = '.\\error.log'
 TEMP_DIR = '.\\inputfile\\temp\\'
 Global_Logger = BackgroundLogManager(log_file_path=log_file_path)
-
 
 class ExcelFileHandler:
     @staticmethod
@@ -521,6 +522,7 @@ class DataProcessor(QThread):
         # 实例化工具
         excel_synccolor_maker = ExcelSyncColorMaker()
         restored_config_data = restored_config_data_Container(len(self.config_data))
+    
         restored_config_data.file1_path = self.file1_path
         restored_config_data.file2_path = self.file2_path
         restored_config_data.config_data = self.config_data
@@ -563,8 +565,10 @@ class DataProcessor(QThread):
             if file2_ext.lower() == '.csv':
                 # CSV文件默认转为XLSX格式
                 file2_ext = '.xlsx'
-            output_path1 = os.path.join(output_path, f"{file1_name}-compare{file1_ext}")
-            output_path2 = os.path.join(output_path, f"{file2_name}-compare{file2_ext}")
+            # output_path1 = os.path.join(output_path, f"{file1_name}-compare{file1_ext}")
+            # output_path2 = os.path.join(output_path, f"{file2_name}-compare{file2_ext}")
+            temp_output_path1 = os.path.join(temp_path, f"{file1_name}-compare{file1_ext}")
+            temp_output_path2 = os.path.join(temp_path, f"{file2_name}-compare{file2_ext}")
             xlsm_output_path1 = os.path.join(output_path, f"{file1_name}-compare.xlsm")
             xlsm_output_path2 = os.path.join(output_path, f"{file2_name}-compare.xlsm")
 
@@ -836,13 +840,54 @@ class DataProcessor(QThread):
             self.logger.info("完成所有sheet对比任务，开始保存File")
             # 保存对比结果
             flag = True
+            # 核心调用：仅传文件路径、工作表名、输出xlsm路径
+            sheet1_name_list = []
+            sheet2_name_list = []
+            for row_data in results_data:
+                sheet1_name_list.append(row_data.sheet1_name)
+                sheet2_name_list.append(row_data.sheet2_name)
+            
+            
+            pythoncom.CoInitialize()
+            # 兼容模式：新建excel app实例，用于创建xlsm并注入VBA
+            Public_excel = win32.DispatchEx("Excel.Application")
+            Public_excel.DisplayAlerts = False
+            Public_excel.Visible = False
+            Public_excel.ScreenUpdating = False
+            Public_excel.EnableEvents = False
+            # Public_excel.Calculation = -4135
+            Public_excel.AskToUpdateLinks = False
+            print(f"开启excel实例耗时：{time.time() - compare_compeleted_time}s")
+            time1 = time.time()
             while(flag):
-                status, error = ExcelFileHandler.saving_file(wb1, output_path1)
+                status, error = ExcelFileHandler.saving_file(wb1, temp_output_path1)
+                
                 if status:
                     self.signal_list.progress_current_task.emit("File1保存成功")
                     self.logger.info("File1保存成功")
-                    self.signal_list.progress_current_task.emit(f"File1:output_path1 = {output_path1}")
-                    self.logger.info(f"File1:output_path1 = {output_path1}")
+                    self.signal_list.progress_current_task.emit(f"File1:temp_output_path1 = {temp_output_path1}")
+                    self.logger.info(f"File1:temp_output_path1 = {temp_output_path1}")
+                    # 插入VBA宏代码及同步按钮
+                    while(flag):
+                        self.signal_list.progress_current_task.emit("创建File1.xlsm文件，并添加宏代码...")
+                        # 创建File1.xlsm文件，并添加宏代码
+                        result, err = excel_synccolor_maker.add_macro_to_excel(
+                            file_path = temp_output_path1,
+                            sheet_name_list = sheet1_name_list,
+                            save_xlsm_path = xlsm_output_path1,
+                            excel_app = Public_excel
+                        )
+                        if result:
+                            self.logger.info("创建File1.xlsm文件完成")
+                            self.signal_list.progress_current_task.emit("创建File1.xlsm文件完成")
+                            break
+                        else:
+                            # 保存失败，询问是否重试
+                            self.signal_list.progress_current_task.emit(f"{err}")
+                            self.signal_list.error_occurred.emit("QUESTION", err.split("\n堆栈：")[0], self)
+                            self.exec()
+                            if not self.return_value:
+                                raise ValueError(f"创建File1.xlsm文件失败：{str(err.split("\n堆栈：")[0])}")
                     break
                 else:
                     # 保存失败，询问是否重试
@@ -850,49 +895,52 @@ class DataProcessor(QThread):
                     self.signal_list.error_occurred.emit("QUESTION", error, self)
                     self.exec()
                     if not self.return_value:
-                        raise ValueError(f"文件保存失败：{str(e)}")
+                        raise ValueError(f"文件保存失败：{str(error)}")
                     
             self.signal_list.progress_updated.emit(95)
 
             while(flag):
-                status, error  = ExcelFileHandler.saving_file(wb2, output_path2)
+                status, error  = ExcelFileHandler.saving_file(wb2, temp_output_path2)
                 if status:
                     self.signal_list.progress_current_task.emit("File2保存成功")
                     self.logger.info("File2保存成功")
-                    self.signal_list.progress_current_task.emit(f"File2:output_path2 = {output_path2}")
-                    self.logger.info(f"File2:output_path2 = {output_path2}")
+                    self.signal_list.progress_current_task.emit(f"File2:temp_output_path2 = {temp_output_path2}")
+                    self.logger.info(f"File2:temp_output_path2 = {temp_output_path2}")
+                    # 插入VBA宏代码及同步按钮
+                    while(flag):
+                        self.signal_list.progress_current_task.emit("创建File2.xlsm文件，并添加宏代码...")
+                        # 创建File2.xlsm文件，并添加宏代码
+                        result, err = excel_synccolor_maker.add_macro_to_excel(
+                            file_path = temp_output_path2,
+                            sheet_name_list = sheet2_name_list,
+                            save_xlsm_path = xlsm_output_path2,
+                            excel_app = Public_excel
+                        )
+                        if result:
+                            self.logger.info("创建File2.xlsm文件完成")
+                            self.signal_list.progress_current_task.emit("创建File2.xlsm文件完成")
+                            break
+                        else:
+                            # 保存失败，询问是否重试
+                            self.signal_list.progress_current_task.emit(f"{err}")
+                            self.signal_list.error_occurred.emit("QUESTION", err.split("\n堆栈：")[0], self)
+                            self.exec()
+                            if not self.return_value:
+                                raise ValueError(f"创建File2.xlsm文件失败：{str(err.split("\n堆栈：")[0])}")
                     break
                 else:
                     # 保存失败，询问是否重试
                     self.signal_list.error_occurred.emit("QUESTION", error, self)
                     self.exec()
                     if not self.return_value:
-                        raise ValueError(f"文件保存失败：{str(e)}")
+                        raise ValueError(f"文件保存失败：{str(error)}")
                     
-            # 插入VBA宏代码及同步按钮
-            # 核心调用：仅传文件路径、工作表名、输出xlsm路径
-            sheet1_name_list = []
-            sheet2_name_list = []
-            for row_data in results_data:
-                sheet1_name_list.append(row_data.sheet1_name)
-                sheet2_name_list.append(row_data.sheet2_name)
-                
             
-            excel_synccolor_maker.add_macro_to_excel(
-                file_path = output_path1,
-                sheet_name_list = sheet1_name_list,
-                save_xlsm_path = xlsm_output_path1
-            )
+
             
-            excel_synccolor_maker.add_macro_to_excel(
-                file_path = output_path2,
-                sheet_name_list = sheet2_name_list,
-                save_xlsm_path = xlsm_output_path2
-            )
-            
-            FileHandler.delete_file(output_path1)
-            FileHandler.delete_file(output_path2)
-            
+            time2 = time.time()
+            print(f"注入宏耗时：{time2 - time1}s")
+                    
             saving_compeleted_time = time.time()
             self.signal_list.progress_current_task.emit(textwrap.dedent(f"""
             ======================================
@@ -975,7 +1023,18 @@ class DataProcessor(QThread):
                 ExcelFileHandler.safe_close_wb(wb1)
             if wb2 is not None:
                 ExcelFileHandler.safe_close_wb(wb2)
-
+                
+            # 清理两份临时文件
+            self.signal_list.progress_current_task.emit("清理临时文件")
+            for f in [temp_output_path1, temp_output_path2]:
+                try:
+                    FileHandler.delete_file(f)
+                except Exception:
+                    pass
+                
+            # 释放COM线程环境，和CoInitialize成对
+            pythoncom.CoUninitialize()
+            
         return None
 
     def create_chart(self, sheet, chart_name, labels_range, data_range, position_row, position_col, colors_list):
@@ -1100,13 +1159,11 @@ class DataProcessingTool(QMainWindow):
         """初始化后台日志管理器"""
         # self.logger = BackgroundLogManager(log_file_path=log_file_path)
         self.logger = Global_Logger
-
+        
         """初始化用户界面"""
         main_widget = QWidget()
         main_layout = QVBoxLayout(main_widget)
         self.file_operator = FileHandler(log_file_path)
-        
-
         
         # 一键清空配置按钮
         clear_button_layout = QHBoxLayout()
@@ -1169,7 +1226,6 @@ class DataProcessingTool(QMainWindow):
         file_layout.addWidget(self.file2_selector)
         file_layout.setAlignment(Qt.AlignTop)
         
-
         # 选择需要对比的sheet数量
         self.table_row_number_layout = QHBoxLayout()
         table_row_number_label = QLabel("选择需要对比的sheet数量")
@@ -1732,13 +1788,20 @@ class DataProcessingTool(QMainWindow):
     def open_result_file(self, up_or_down):
         if up_or_down == 0:
             status, error = self.file_operator.open_excel_file(self.output_file_path1)
+            # 判断：打开失败时，尝试去加载同文件名的xlsm版本
             if status == 0:
+                # 拆分文件名与后缀
                 file_name, file_ext = os.path.splitext(os.path.basename(self.output_file_path1))
+                # 拼接同路径下的xlsm文件完整路径
                 output_file_path = os.path.join(output_path, f"{file_name}.xlsm")
+                # 二次尝试打开xlsm文件
+                print("再次次尝试打开同名.xlsm文件")
                 status, error = self.file_operator.open_excel_file(output_file_path)
+                # 如果xlsm依旧打开失败，抛出警告并返回失败
                 if status == 0:
                     self.signal_list.error_occurred.emit("WARNING", error, None)
                     return False, error
+            # 日志+UI打印：源文件1打开成功
             self.logger.info(f"成功打开Excel文件1: {self.output_file_path1}")
             self.current_task_edit.appendPlainText(f"成功打开Excel文件1: {self.output_file_path1}")
         
@@ -2210,10 +2273,11 @@ class DataProcessingTool(QMainWindow):
         # 处理文件路径和输出路径
         file_name, file_ext = os.path.splitext(os.path.basename(file_path))
         # 处理输出文件扩展名：CSV文件默认转为XLSX，其他格式保留原扩展名
-        if file_ext.lower() == '.csv':
-            output_ext = '.xlsx'
-        else:
-            output_ext = file_ext  # 保留原扩展名（如.xlsx、.xlsm等）
+        # if file_ext.lower() == '.csv':
+        #     output_ext = '.xlsx'
+        # else:
+        #     output_ext = file_ext  # 保留原扩展名（如.xlsx、.xlsm等）
+        output_ext = '.xlsm'
 
         # 构建完整输出路径
         outputfile_path = os.path.join(output_path, f"{file_name}-compare{output_ext}")
@@ -2637,7 +2701,7 @@ class InitialScreen(QWidget):
         
     def closeEvent(self, event):
         """窗口关闭时，主动关闭日志线程"""
-        self.logger.shutdown()  # 关键：显式关闭日志线程
+        # self.logger.shutdown()  # 关键：显式关闭日志线程
         event.accept()
 
 

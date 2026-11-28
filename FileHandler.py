@@ -1,6 +1,7 @@
 import os
 import sys
 import shutil
+import tempfile
 import time
 import logging
 import subprocess
@@ -374,6 +375,7 @@ class FileHandler:
             # 尝试打开文件
             os.startfile(normalized_path)
             error = f"成功打开Excel文件: {file_path}"
+            print(error)
             return True, error
             
         except (FileNotFoundError, ValueError, OSError) as e:
@@ -411,3 +413,22 @@ class FileHandler:
         except Exception as e:
             print(f"清空文件时发生错误：{str(e)}")
             return False
+        
+                
+    def get_system_temp_xlsx() -> str:
+        """在系统temp目录生成一个xlsx临时文件路径"""
+        fd, path = tempfile.mkstemp(suffix=".xlsx")
+        os.close(fd)
+        return path
+
+    def get_system_temp_xlsm() -> str:
+        """在系统temp目录生成一个xlsm临时文件路径"""
+        fd, path = tempfile.mkstemp(suffix=".xlsm")
+        os.close(fd)
+        return path
+    
+    def get_system_temp_dir() -> str:
+        """
+        临时目录：C:/Users/peter.li/AppData/Local/Temp
+        """
+        return tempfile.gettempdir()

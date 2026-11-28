@@ -1,75 +1,150 @@
 # excel_maker.py
 import os
+import shutil
+import time
 import pythoncom
+import pywintypes
 import win32com.client as win32
 from .vba_config import FULL_VBA_CODE, BTN_CONFIG
+from FileHandler import FileHandler
+
 
 
 class ExcelSyncColorMaker:
     def __init__(self):
         self.workbook = None
-
-    def add_macro_to_excel(self, file_path: str, sheet_name_list, save_xlsm_path: str):
+        
+    def add_macro_to_excel(self, file_path: str, sheet_name_list, save_xlsm_path: str, excel_app=None):
         """
         对外统一入口：传入文件路径+工作表名，自动添加宏与按钮
         :param file_path: 原始xlsx文件完整路径
         :param sheet_name: 需要添加按钮的工作表名称
         :param save_xlsm_path: 输出带宏文件路径，后缀必须 .xlsm
-        """# 兼容：传入单个字符串 或 list
+        """
+        
         if isinstance(sheet_name_list, str):
             sheet_name_list = [sheet_name_list]
-            
-        # 格式校验
         if not save_xlsm_path.lower().endswith(".xlsm"):
             raise ValueError("输出文件必须为 .xlsm 格式，xlsx无法存储VBA宏")
+        
+        local_excel = excel_app
+        if local_excel is None:
+            """
+            :兼容模式：自己新建
+            :CoInitialize` → 创建 `Excel.Application` → `Workbooks.Open()
+            :也就是 load workbook /open）→ 读写、注入 VBA、保存、Close、Quit，。
+            :整套流程都必须放在**同一个线程**里
+            """
+            pythoncom.CoInitialize()
+            local_excel = win32.DispatchEx("Excel.Application")
+            local_excel.DisplayAlerts = False
+            local_excel.Visible = False
+            local_excel.ScreenUpdating = False
+            local_excel.EnableEvents = False
+            # local_excel.Calculation = -4135
+            local_excel.AskToUpdateLinks = False
+        
+        abs_file_path = os.path.abspath(file_path)
+        abs_save_xlsm_path = os.path.abspath(save_xlsm_path)
+        out_dir = os.path.dirname(abs_save_xlsm_path)
+        if not os.path.isdir(out_dir):
+            os.makedirs(out_dir, exist_ok=True)
 
-        pythoncom.CoInitialize()
-        excel = None
+        # 临时文件地址：输出xlsm
+        tmp_xlsm_path = FileHandler.get_system_temp_xlsm()
+        
+        wb = None
+        target_sheet = None
         try:
-            excel = win32.DispatchEx("Excel.Application")
-            excel.DisplayAlerts = False
-            # 打开原始表格（只读，不破坏原文件）
-            # self.workbook = excel.Workbooks.Open(Filename=file_path, ReadOnly=True)
-            abs_file_path = os.path.abspath(file_path)
-            abs_save_xlsm_path = os.path.abspath(save_xlsm_path)
-            
-            print(f"转换后的abs_file_path绝对路径：{abs_file_path}")
-            print(f"转换后的abs_save_xlsm_path绝对路径：{abs_save_xlsm_path}")
-            self.workbook = excel.Workbooks.Open(Filename=abs_file_path, ReadOnly=True)
 
-            # ========== 【修正】VBA模块只处理一次，放到循环外面 ==========
+            print(f"原始源文件：{abs_file_path}")
+            print(f"临时xlsm输出：{tmp_xlsm_path}")
+            print(f"最终目标：{abs_save_xlsm_path}")
+
+            # 【重点】打开本地临时副本，不再直接打开OneDrive路径
+            wb = local_excel.Workbooks.Open(Filename=abs_file_path)
+            self.workbook = wb
+
+            vb_proj = wb.VBProject
+            if vb_proj is None:
+                raise RuntimeError(
+                    "无法获取VBA工程！请打开Excel：文件→选项→信任中心→信任中心设置→宏设置，勾选【信任访问VBA工程对象模型】\n"
+                    "同时确认Python(pywin32)和Excel同为32位/同为64位"
+                )
+
             self._remove_old_vba()
             self._inject_vba()
 
-            # 循环工作表：仅添加按钮，不再重复注入宏
             index = 0
             for sheet_name in sheet_name_list:
                 try:
-                    target_sheet = self.workbook.Worksheets(sheet_name)
+                    target_sheet = wb.Worksheets(sheet_name)
                 except Exception:
-                    raise ValueError(f"工作表【{sheet_name}】不存在，请检查名称")
-
+                    err = f"工作表【{sheet_name}】不存在，请检查名称"
+                    return False, err
                 self._remove_old_button(target_sheet)
                 self._add_button(target_sheet, index)
                 index += 1
-                
-            # return self.workbook
 
-            # 另存为启用宏文件
-            print(f"save_xlsm_path = {abs_save_xlsm_path}")
-            self.workbook.SaveAs(Filename=abs_save_xlsm_path, FileFormat=52)
-            print(f"✅ 处理完成，文件输出至：{abs_save_xlsm_path}")
-
+            wb.SaveAs(Filename=tmp_xlsm_path, FileFormat=52)
+            print(f"✅ 临时xlsm写入完成")
+            
+            # time.sleep(0.6)
+            # 复制到用户最终OneDrive路径
+            shutil.copy2(tmp_xlsm_path, abs_save_xlsm_path)
+            print(f"✅ 文件已复制到目标路径：{abs_save_xlsm_path}")
+        except pywintypes.com_error as e:
+            err = (
+                f'===== COM完整异常 =====\n'
+                f'hresult: {e.hresult}\n'
+                f'strerror: {e.strerror}\n'
+                f'excepinfo: {e.excepinfo}\n'
+            )
+            print(err)
+            return False, err
         except Exception as err:
-            raise RuntimeError(f"添加宏失败：{str(err)}") from err
+            # 重点：在这里判断，这个异常是不是com_error
+            if isinstance(err, pywintypes.com_error):
+                e = err
+                raw_detail = ""
+                if e.excepinfo is not None and len(e.excepinfo) >= 3:
+                    raw_detail = e.excepinfo[2]
+                err_msg = (
+                    f'===== 包装后的COM异常 =====\n'
+                    f'hresult: {e.hresult}\n'
+                    f'strerror: {e.strerror}\n'
+                    f'excepinfo: {e.excepinfo}\n'
+                    f'【Excel原生提示】: {raw_detail}\n'
+                    f'repr(e): {repr(e)}'
+                )
+            else:
+                import traceback
+                tb = traceback.format_exc()
+                err_msg = f"添加宏失败：{str(err)}\n堆栈：\n{tb}"
+            print(err_msg)
+            return False, err_msg
+        
         finally:
-            # 强制释放Excel进程，避免后台残留
-            if self.workbook is not None:
-                self.workbook.Close(SaveChanges=False)
-            if excel is not None:
-                excel.Quit()
-            pythoncom.CoUninitialize()
-
+            if wb is not None:
+                try:
+                    wb.Close(SaveChanges=False)
+                except Exception:
+                    pass
+            if excel_app is None:
+                try:
+                    local_excel.Quit()
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+      
+            # pythoncom.CoUninitialize()
+            # 清理临时文件
+            try:
+                os.remove(tmp_xlsm_path)
+            except Exception:
+                pass
+        return True, None
+    
     # ---------------------- 内部私有方法 ----------------------
     def _inject_vba(self) -> None:
         """注入全套VBA同步宏代码"""
